@@ -7,6 +7,11 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
+    // Вспомогательные node-скрипты (CI), не браузерный и не TS-код.
+    files: ['scripts/**/*.mjs'],
+    languageOptions: { globals: { process: 'readonly', console: 'readonly' } }
+  },
+  {
     rules: {
       // CLAUDE.md §2: без any без явной причины в комментарии
       '@typescript-eslint/no-explicit-any': 'error',

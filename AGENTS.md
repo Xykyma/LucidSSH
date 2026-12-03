@@ -177,6 +177,7 @@ Of the three ADRs recorded from that session, only `docs/agent/adr/0002-no-local
 - Package manager: **npm** (decision from 2026-07-02). Lockfile — `package-lock.json` only.
 - Build: **electron-vite** (main + preload + renderer), packaging — electron-builder.
 - Scripts (`package.json` is the source of truth):
+  - `predev` — npm pre-hook for `dev`: `install-electron`, the official Electron installer (Electron 42+ no longer downloads the binary in `postinstall`). Reuses an already installed binary and the shared `@electron/get` ZIP cache, so repeat runs don't re-download.
   - `dev` — run Electron in development mode (electron-vite dev)
   - `build` — production build (electron-vite build)
   - `dist` — build + package the installer via electron-builder
@@ -186,6 +187,7 @@ Of the three ADRs recorded from that session, only `docs/agent/adr/0002-no-local
   - `rebuild:test` / `rebuild:app` — see below, native-module ABI switch
 - Node 20+ is required (`engines`), locally pinned to Node 22 (`.nvmrc`).
 - Run `typecheck` and `lint` before committing code changes; don't propose a commit with a failing typecheck.
+- **Electron binary after a clean `npm ci`.** Electron 42+ no longer downloads its binary in `postinstall`, so right after `npm ci` the binary may be absent. The working sequence on a fresh checkout (Node per `.nvmrc`): `npm ci` → `npm run rebuild:app` → `npm run dev` — the first `dev` installs the binary via `predev`, no manual `install-electron` needed. `rebuild:app` only rebuilds native addons; `predev` only installs the binary and never touches the addons.
 - **Native module ABI switch (`better-sqlite3`, `keytar`).** `npm run dev`/`dist` need a build against the Electron ABI, `vitest` needs the system Node ABI; the same `node_modules` can't satisfy both at once (discovered 2026-07-24). Before running tests that touch `better-sqlite3`/`keytar` (e.g. `history/*.test.ts`) — `npm run rebuild:test`; afterward, before going back to `npm run dev` — always `npm run rebuild:app`. The repository's working (default) state is the Electron ABI.
 
 ---
