@@ -30,8 +30,18 @@ jobs:
       - run: npm test
       - if: github.event_name == 'pull_request'
         run: npm run rebuild:app
+      # predev installs the Electron binary (Electron 42+ no longer downloads
+      # it in postinstall); --help makes electron-vite exit without a GUI.
+      - if: github.event_name == 'pull_request'
+        run: npm run dev -- --help
+      - name: Verify Electron binary installed by predev (headless)
+        if: github.event_name == 'pull_request'
+        run: node scripts/check-electron-binary.mjs --record node_modules/.electron-zip-snapshot.json
       - if: github.event_name == 'pull_request'
         run: npm run dist -- --win --publish never
+      # Packaging must reuse the ZIP predev fetched, not re-download it.
+      - if: github.event_name == 'pull_request'
+        run: node scripts/check-electron-binary.mjs --verify node_modules/.electron-zip-snapshot.json
       - name: Verify Windows packages (NSIS Setup + Portable)
         if: github.event_name == 'pull_request'
         shell: pwsh
@@ -54,6 +64,11 @@ jobs:
       - run: npm test
       # Native modules must match the Electron ABI for packaging (CLAUDE.md §9).
       - run: npm run rebuild:app
+      # Same headless predev check as the Windows job; --help exits without a GUI.
+      - run: npm run dev -- --help
+      - run: node scripts/check-electron-binary.mjs --record node_modules/.electron-zip-snapshot.json
       - run: npm run dist -- --linux --publish never
+      # Packaging must reuse the ZIP predev fetched, not re-download it.
+      - run: node scripts/check-electron-binary.mjs --verify node_modules/.electron-zip-snapshot.json
       - name: Verify Linux packages (AppImage + DEB)
         run: ls release/*.AppImage release/*.deb
