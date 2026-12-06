@@ -41,7 +41,9 @@ export async function initMainI18n(): Promise<void> {
 }
 
 export function t(key: string, options?: Record<string, unknown>): string {
-  return i18next.t(key, options);
+  // i18next 27: вызов без опций и с опциями — разные кортежи TFunction,
+  // поэтому undefined-опции нельзя передавать вторым аргументом
+  return options === undefined ? i18next.t(key) : i18next.t(key, options);
 }
 
 export async function changeMainLanguage(lng: string): Promise<void> {

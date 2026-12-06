@@ -22,5 +22,7 @@ export function wrapJumpStep(t: TFunction, step: string | undefined, text: strin
  * то, чего требовалось избежать.
  */
 export function formatLogEntry(t: TFunction, entry: ConnectionLogEntry): string {
-  return wrapJumpStep(t, entry.step, t(entry.messageKey, entry.params));
+  // i18next 27: явный undefined вторым аргументом не проходит по типу TFunction
+  const text = entry.params === undefined ? t(entry.messageKey) : t(entry.messageKey, entry.params);
+  return wrapJumpStep(t, entry.step, text);
 }
