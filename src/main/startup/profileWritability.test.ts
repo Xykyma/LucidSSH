@@ -40,7 +40,11 @@ vi.mock('electron', () => ({
   },
 }));
 
-const platformDesc = Object.getOwnPropertyDescriptor(process, 'platform')!;
+// Моделируем Windows для профиля, не меняя платформу для загрузчика SQLite.
+vi.mock(import('node:os'), async (importOriginal) => ({
+  ...await importOriginal(),
+  platform: () => 'win32'
+}));
 
 function freshWritability(): Promise<typeof import('./profileWritability')> {
   vi.resetModules();
@@ -51,7 +55,6 @@ function freshWritability(): Promise<typeof import('./profileWritability')> {
 function portableEnv(): void {
   packaged = true;
   process.env[ENV] = exeDir;
-  Object.defineProperty(process, 'platform', { value: 'win32' });
 }
 
 /** rmSync падает на read-only файлах (chmod 0444) на Windows — сначала снимаем атрибут. */
@@ -104,7 +107,6 @@ beforeEach(() => {
 afterEach(() => {
   packaged = false;
   delete process.env[ENV];
-  Object.defineProperty(process, 'platform', platformDesc);
   rmTree(dir);
   rmTree(exeDir);
 });

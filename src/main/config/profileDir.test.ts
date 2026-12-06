@@ -8,8 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
  * держит все данные рядом с исходным exe (PORTABLE_EXECUTABLE_DIR от
  * electron-builder), установленная сборка, dev и другие платформы — в
  * системном каталоге. Тот же приём мока electron и реальной временной ФС, что
- * в config/store.test.ts; process.platform стаббится через
- * Object.defineProperty (дескриптор configurable), после теста возвращается.
+ * в config/store.test.ts. Платформа подменяется только для выбора профиля,
+ * чтобы нативный SQLite загрузился для реальной ОС.
  */
 
 const ENV = 'PORTABLE_EXECUTABLE_DIR';
@@ -17,6 +17,7 @@ const ENV = 'PORTABLE_EXECUTABLE_DIR';
 let dir = ''; // системный каталог (userData)
 let exeDir = ''; // каталог исходного portable exe
 let packaged = false;
+let profilePlatform: NodeJS.Platform;
 
 vi.mock('electron', () => ({
   app: {
@@ -28,7 +29,10 @@ vi.mock('electron', () => ({
   }
 }));
 
-const platformDesc = Object.getOwnPropertyDescriptor(process, 'platform')!;
+vi.mock(import('node:os'), async (importOriginal) => ({
+  ...await importOriginal(),
+  platform: () => profilePlatform
+}));
 
 function freshStore(): Promise<typeof import('./store')> {
   vi.resetModules();
@@ -36,6 +40,7 @@ function freshStore(): Promise<typeof import('./store')> {
 }
 
 beforeEach(() => {
+  profilePlatform = 'win32';
   dir = mkdtempSync(join(tmpdir(), 'lucidssh-profile-sys-'));
   exeDir = mkdtempSync(join(tmpdir(), 'lucidssh-profile-exe-'));
 });
@@ -43,7 +48,6 @@ beforeEach(() => {
 afterEach(async () => {
   packaged = false;
   delete process.env[ENV];
-  Object.defineProperty(process, 'platform', platformDesc);
   const { closeHostsDb } = await import('../hosts/db');
   closeHostsDb();
   const { closeHistoryDb } = await import('../history/db');
@@ -56,7 +60,6 @@ describe('configDir — portable-сборка Windows', () => {
   it('настройки, обе БД, known_hosts и резервные копии создаются в каталоге exe; системный профиль нетронут', async () => {
     packaged = true;
     process.env[ENV] = exeDir;
-    Object.defineProperty(process, 'platform', { value: 'win32' }); // portable-режим существует только на Windows, а CI гоняет тесты и на Linux
 
     const store = await freshStore();
     expect(store.configDir()).toBe(exeDir);
@@ -108,7 +111,7 @@ describe('configDir — системный каталог сохраняется
   it('не-Windows платформа переменную игнорирует', async () => {
     packaged = true;
     process.env[ENV] = exeDir;
-    Object.defineProperty(process, 'platform', { value: 'linux' });
+    profilePlatform = 'linux';
     const store = await freshStore();
     expect(store.configDir()).toBe(dir);
   });
