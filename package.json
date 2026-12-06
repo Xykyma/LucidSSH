@@ -36,7 +36,7 @@
     "@xterm/xterm": "^6.0.0",
     "better-sqlite3": "13.2.0",
     "electron-updater": "^6.8.11",
-    "i18next": "^26.3.4",
+    "i18next": "^27.2.10",
     "i18next-fs-backend": "^2.6.10",
     "keytar": "^7.9.0",
     "react": "^19.3.1",
