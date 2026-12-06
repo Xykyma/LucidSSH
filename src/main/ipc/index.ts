@@ -121,16 +121,24 @@ export function registerIpcHandlers(): void {
   );
 
   // --- Буфер обмена (§14 гайда: пароли/passphrase приложение в буфер не пишет) ---
-  ipcMain.handle(IPC.clipboardRead, (event): string => {
+  ipcMain.handle(IPC.clipboardRead, async (event): Promise<string> => {
     assertSenderIsMainWindow(event);
     // Ограничение размера: защита от вставки гигантского буфера
-    return clipboard.readText().slice(0, 1_000_000);
+    try {
+      const text = await clipboard.readText();
+      return text.slice(0, 1_000_000);
+    } catch {
+      // Electron logs rejected invoke handlers before returning their error.
+      throw new Error('Clipboard read failed');
+    }
   });
 
   ipcMain.on(IPC.clipboardWrite, (event, text: unknown) => {
     assertSenderIsMainWindow(event);
     if (typeof text !== 'string' || text.length > 1_000_000) return;
-    clipboard.writeText(text);
+    void clipboard.writeText(text).catch(() => {
+      console.warn('Clipboard write failed');
+    });
   });
 
   ipcMain.handle(IPC.hostFormMenuShow, (event, canCopy: unknown): void => {

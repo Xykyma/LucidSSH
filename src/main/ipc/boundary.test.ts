@@ -405,7 +405,7 @@ const MOCKED_MODULES: unknown[] = [
  *  отправитель отклонён). */
 function delegateSpies(): unknown[] {
   const out: unknown[] = [];
-  for (const mod of MOCKED_MODULES) collectMockFns(mod, 1, out);
+  for (const mod of MOCKED_MODULES) collectMockFns(mod, 2, out);
   return out.filter((fn) => fn !== mockGetMainWindow);
 }
 
@@ -574,6 +574,82 @@ describe('пункт 1 — сторож отправителя (параметр
   // — кейс `hosts:delete` из it.each выше падал с сообщением об ошибке
   // валидатора id на undefined вместо «IPC from unknown sender rejected» (и
   // repo.getHost/deleteHost получали вызов до отказа). Правка возвращена.
+});
+
+describe('clipboard:read', () => {
+  it('возвращает обычный текст без изменений', async () => {
+    vi.mocked(electron.clipboard.readText).mockResolvedValueOnce('текст\nбуфера');
+
+    expect(await invoke(IPC.clipboardRead, mainEvent())).toEqual({
+      ok: true, value: 'текст\nбуфера'
+    });
+  });
+
+  it('дожидается текста и обрезает его до миллиона символов', async () => {
+    const text = 'я'.repeat(1_000_000);
+    vi.mocked(electron.clipboard.readText).mockResolvedValueOnce(`${text}лишнее`);
+
+    const result = await invoke(IPC.clipboardRead, mainEvent());
+
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value === text).toBe(true);
+  });
+
+  it('заменяет отказ Clipboard API безопасной ошибкой до журналирования Electron', async () => {
+    vi.mocked(electron.clipboard.readText).mockRejectedValueOnce(
+      new Error('synthetic clipboard contents', { cause: new Error('nested synthetic data') })
+    );
+
+    const result = await invoke(IPC.clipboardRead, mainEvent());
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toHaveProperty('message', 'Clipboard read failed');
+    expect(result.error).not.toHaveProperty('cause');
+  });
+});
+
+describe('clipboard:write', () => {
+  it('отклоняет чужого отправителя до записи даже с допустимым текстом', async () => {
+    const result = await invoke(IPC.clipboardWrite, foreignEvent(), 'пример');
+
+    expect(result).toEqual({ ok: false, error: expect.any(IpcValidationError) });
+    expect(electron.clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it('передаёт в буфер текст допустимой длины', async () => {
+    const text = 'x'.repeat(1_000_000);
+    const write = vi.mocked(electron.clipboard.writeText).mockResolvedValueOnce(undefined);
+
+    expect(await invoke(IPC.clipboardWrite, mainEvent(), text)).toEqual({
+      ok: true, value: undefined
+    });
+    expect(write.mock.calls[0]?.[0] === text).toBe(true);
+  });
+
+  it.each([
+    { reason: 'не строка', value: { text: 'пример' } },
+    { reason: 'длиннее миллиона символов', value: 'x'.repeat(1_000_001) }
+  ])('не обращается к буферу, если аргумент $reason', async ({ value }) => {
+    expect(await invoke(IPC.clipboardWrite, mainEvent(), value)).toEqual({
+      ok: true, value: undefined
+    });
+    expect(electron.clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it('обрабатывает отказ ОС, не выводя содержимое буфера', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      vi.mocked(electron.clipboard.writeText).mockRejectedValueOnce(new Error('секретный текст'));
+
+      expect(await invoke(IPC.clipboardWrite, mainEvent(), 'секретный текст')).toEqual({
+        ok: true, value: undefined
+      });
+      expect(warning.mock.calls).toEqual([['Clipboard write failed']]);
+    } finally {
+      warning.mockRestore();
+    }
+  });
 });
 
 describe('host form edit menu — узкий канал без кода, ролей и содержимого поля', () => {

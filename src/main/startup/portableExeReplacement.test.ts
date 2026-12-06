@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
  * запусками (идентичность секретов не ломается). Реальная замена
  * опубликованной сборки — живая приёмка тикета 09. Тот же приём мока
  * electron и реальной временной ФС, что config/profileDir.test.ts;
- * better-sqlite3 — нативный, перед прогоном нужен `npm run rebuild:test`.
+ * better-sqlite3 использует реальный нативный бинарник платформы теста.
  */
 
 const ENV = 'PORTABLE_EXECUTABLE_DIR';
@@ -31,12 +31,11 @@ vi.mock('electron', () => ({
   }
 }));
 
-const platformDesc = Object.getOwnPropertyDescriptor(process, 'platform')!;
-
-function portableEnv(): void {
-  process.env[ENV] = exeDir;
-  Object.defineProperty(process, 'platform', { value: 'win32' }); // portable-режим существует только на Windows, а CI гоняет тесты и на Linux
-}
+// Моделируем Windows для профиля, не меняя платформу для загрузчика SQLite.
+vi.mock(import('node:os'), async (importOriginal) => ({
+  ...await importOriginal(),
+  platform: () => 'win32'
+}));
 
 /** Профиль прежней сборки: валидный profile.id и обе БД старой схемы. */
 async function seedOldProfile(): Promise<void> {
@@ -94,12 +93,11 @@ async function seedOldProfile(): Promise<void> {
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'lucidssh-replace-sys-'));
   exeDir = mkdtempSync(join(tmpdir(), 'lucidssh-replace-exe-'));
-  portableEnv();
+  process.env[ENV] = exeDir;
 });
 
 afterEach(async () => {
   delete process.env[ENV];
-  Object.defineProperty(process, 'platform', platformDesc);
   (await import('../hosts/db')).closeHostsDb();
   (await import('../history/db')).closeHistoryDb();
   rmSync(dir, { recursive: true, force: true });

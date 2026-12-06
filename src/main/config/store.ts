@@ -1,5 +1,6 @@
 import { app } from 'electron';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { platform } from 'node:os';
 import { join } from 'node:path';
 import { combineConfig, projectState, type AppConfig } from '@shared/config';
 import { createDefaultConfig } from './defaults';
@@ -32,7 +33,7 @@ export function configDir(): string {
 
 /** Режимом владеет запущенный артефакт (см. configDir). */
 export function isPortableBuild(): boolean {
-  return app.isPackaged && process.platform === 'win32' && !!process.env.PORTABLE_EXECUTABLE_DIR;
+  return app.isPackaged && platform() === 'win32' && !!process.env.PORTABLE_EXECUTABLE_DIR;
 }
 
 function configPath(): string {

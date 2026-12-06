@@ -59,7 +59,9 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
-      - run: sudo apt-get install -y libsecret-1-dev
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libsecret-1-dev
       - run: npm ci
       - run: npm test
       # Native modules must match the Electron ABI for packaging (CLAUDE.md §9).
