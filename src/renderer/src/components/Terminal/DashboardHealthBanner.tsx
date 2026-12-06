@@ -1,5 +1,6 @@
 import type { JSX } from 'react';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import type { DashboardAlert, DashboardAlertIssue, DashboardMetrics } from '@shared/dashboard';
 import { Icon } from '@/components/common/Icon';
 
@@ -13,8 +14,8 @@ import { Icon } from '@/components/common/Icon';
  * крестик скрывает только свою находку, не создавая персистентный мьют (DASH-10).
  */
 
-function issueText(
-  t: (key: string, opts?: Record<string, unknown>) => string,
+export function issueText(
+  t: TFunction,
   issue: DashboardAlertIssue,
   metrics: DashboardMetrics | undefined
 ): string {

@@ -1,6 +1,7 @@
 import type { JSX } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import type { HistoryEntry, HistoryHostChip } from '@shared/history';
 import { isSignalExitCode } from '@shared/ssh';
 import { insertIntoComposer } from '@/stores/composerBus';
@@ -25,7 +26,7 @@ import { resolveClearTarget, showsSessionChip, type HostFilter } from './history
 
 const HINT_LIMIT = 3; // §5.1: подсказка показывается не более 3 раз
 
-function relativeTime(iso: string, t: (k: string, o?: Record<string, number>) => string): string {
+export function relativeTime(iso: string, t: TFunction): string {
   const diff = Date.now() - new Date(iso).getTime();
   const min = Math.floor(diff / 60000);
   if (min < 1) return t('history.time.now');
