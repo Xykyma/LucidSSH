@@ -42,6 +42,7 @@ Where to look for what before working on a module. For internal work, each agent
 | `Development_Roadmap.md` | `private/Development_Roadmap.md` (Russian) | Doubt about "is this in 1.0 or later" — check against scope (§3). |
 | `Release_and_Update_Strategy.md` | `private/Release_and_Update_Strategy.md` (full, Russian), `docs/Release_and_Update_Strategy.md` (public, English) | Work on the auto-update module (`updates/`), version bumps, channel/signing strategy. Check before any release-pipeline change — use the `private/` version. |
 | `Local_LLM_Spec.md` | `private/Local_LLM_Spec.md` (Russian) | **Reference only, for a future version.** Do not implement in 1.0 code. |
+| `QA_Workflow.md` | `private/QA_Workflow.md` (Russian) | Any local QA run: the QA toolchain pair, cache, ABI cycle (§1); isolation, OpenSSH stand, evidence/cleanup sections arrive with QA-infrastructure tickets 02–04. |
 | `Ideas_Backlog.md`, `Design_Readiness_Checklist.md` | `private/` (Russian) | Unsorted ideas and a design-phase checklist — usually not needed for writing code. |
 | `README.md` | repository root | Public, usually not needed for writing code. |
 
@@ -185,10 +186,11 @@ Of the three ADRs recorded from that session, only `docs/agent/adr/0002-no-local
   - `lint` — ESLint (flat config)
   - `test` / `test:watch` — vitest
   - `rebuild:test` / `rebuild:app` — see below, native-module ABI switch
-- Node 20+ is required (`engines`), locally pinned to Node 22 (`.nvmrc`).
+- Node.js `>=22.13.0` is required (`engines` in `package.json` — the product requirement); `.nvmrc` pins the Node 22 line locally. The exact QA pair below is a local QA rule, not a product requirement.
 - Run `typecheck` and `lint` before committing code changes; don't propose a commit with a failing typecheck.
 - **Electron binary after a clean `npm ci`.** Electron 42+ no longer downloads its binary in `postinstall`, so right after `npm ci` the binary may be absent. The working sequence on a fresh checkout (Node per `.nvmrc`): `npm ci` → `npm run rebuild:app` → `npm run dev` — the first `dev` installs the binary via `predev`, no manual `install-electron` needed. `rebuild:app` only rebuilds native addons; `predev` only installs the binary and never touches the addons.
 - **Native module ABI switch (`better-sqlite3`, `keytar`).** `npm run dev`/`dist` need a build against the Electron ABI, `vitest` needs the system Node ABI; the same `node_modules` can't satisfy both at once (discovered 2026-07-24). Before running tests that touch `better-sqlite3`/`keytar` (e.g. `history/*.test.ts`) — `npm run rebuild:test`; afterward, before going back to `npm run dev` — always `npm run rebuild:app`. The repository's working (default) state is the Electron ABI.
+- **QA toolchain pair (local QA and lockfile operations).** For local QA runs and any operation that changes dependencies or `package-lock.json`, use the agreed QA pair — **Node.js 22.23.5 / npm 10.9.9** (explicit reproduction of earlier results: 22.23.4, same npm; never a silent fallback to the system Node). Preflight is `scripts/qa/toolchain.ps1` (Windows) / `scripts/qa/toolchain.sh` (WSL/Linux): `ensure` verifies or prepares the per-platform cache from the signed Node.js manifest + SHA-256 of the official archive (the system Node, shell profiles, global npm config and the machine `PATH` are never touched), `run <cmd>` (bash: `run -- <cmd>`) executes with a child-process-only `PATH`, `test` runs the `rebuild:test` → Vitest → `rebuild:app` cycle with live ABI probes (after a failed restore, `dev`/`dist` must not run from that `node_modules` until `run npm run rebuild:app` restores the Electron ABI), `guard` blocks `dev`/`dist` when the native modules don't match the Electron ABI. Windows and WSL keep separate caches, working copies and `node_modules`. Full regulations — `private/QA_Workflow.md`.
 
 ---
 
