@@ -41,7 +41,7 @@
     "keytar": "^7.9.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-i18next": "^17.1.13",
+    "react-i18next": "^18.0.3",
     "ssh2": "^1.17.0"
   },
   "devDependencies": {
