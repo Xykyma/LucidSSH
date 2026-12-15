@@ -91,7 +91,7 @@ function Get-NodeField([string]$NodeExe, [string]$Expression) {
   return ($value | Out-String).Trim()
 }
 
-# Prints the measured runtime facts; fails if the runtime is not the pinned one.
+# Returns the measured runtime facts; fails if the runtime is not the pinned one.
 function Assert-Runtime([string]$HomeDir) {
   $nodeExe = Join-Path $HomeDir 'node.exe'
   if (-not (Test-Path $nodeExe)) { Die "runtime binary missing: $nodeExe" }
@@ -108,7 +108,10 @@ function Assert-Runtime([string]$HomeDir) {
   if ($LASTEXITCODE -ne 0 -or $npmVersion -ne $ExpectedNpmVersion) { Die "wrong npm: $npmVersion, expected $ExpectedNpmVersion" }
   $modules = Get-NodeField $nodeExe 'process.versions.modules'
   $napi = Get-NodeField $nodeExe 'process.versions.napi'
-  Info ("runtime {{""node"":""{0}"",""npm"":""{1}"",""platform"":""{2}"",""arch"":""{3}"",""modules"":""{4}"",""napi"":""{5}"",""execPath"":""{6}""}}" -f $version, $npmVersion, $platform, $arch, $modules, $napi, $execPath)
+  return [ordered]@{
+    node = $version; npm = $npmVersion; platform = $platform; arch = $arch
+    modules = $modules; napi = $napi; execPath = $execPath
+  }
 }
 
 function Import-ReleaseKeys([string]$Gpg, [string]$TempDir) {
@@ -178,8 +181,7 @@ function Install-Pin {
     if ($actual -ne $expected) { Die "SHA-256 mismatch for $Archive ($actual); the archive is not activated" }
     Info "SHA-256 OK: $expected"
     Expand-Archive -Path (Join-Path $tmp $Archive) -DestinationPath $tmp
-    Assert-Runtime (Join-Path $tmp "node-v$NodeVersion-win-x64")
-    $nodeExe = Join-Path $tmp "node-v$NodeVersion-win-x64\node.exe"
+    $runtime = Assert-Runtime (Join-Path $tmp "node-v$NodeVersion-win-x64")
     [ordered]@{
       nodeVersion       = $NodeVersion
       npmVersion        = $ExpectedNpmVersion
@@ -191,8 +193,8 @@ function Install-Pin {
       manifestUrl       = "$DistBaseUrl/v$NodeVersion/SHASUMS256.txt"
       signerFingerprint = $signer
       pinnedAtUtc       = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-      nodeModules       = Get-NodeField $nodeExe 'process.versions.modules'
-      nodeNapi          = Get-NodeField $nodeExe 'process.versions.napi'
+      nodeModules       = $runtime.modules
+      nodeNapi          = $runtime.napi
     } | ConvertTo-Json | Set-Content -Path (Join-Path $tmp 'toolchain.json') -Encoding utf8
     if (Test-Path $RuntimeDir) { Die "cache path appeared during pinning: $RuntimeDir; refusing to overwrite" }
     Move-Item -Path $tmp -Destination $RuntimeDir
@@ -203,7 +205,11 @@ function Install-Pin {
 }
 
 function Ensure-Cache {
-  if (-not (Test-Path $RuntimeDir)) { Install-Pin; return }
+  if (-not (Test-Path $RuntimeDir)) {
+    Install-Pin
+    Info ("runtime " + ((Assert-Runtime $RuntimeHome) | ConvertTo-Json -Compress))
+    return
+  }
   if (-not (Test-Path $Marker)) { Die "ambiguous cache (no toolchain.json): $RuntimeDir; remove it and re-run ensure" }
   $meta = Get-Content $Marker -Raw | ConvertFrom-Json
   if ($meta.nodeVersion -ne $NodeVersion) { Die "cache version mismatch in $Marker; remove $RuntimeDir and re-run ensure" }
@@ -213,7 +219,7 @@ function Ensure-Cache {
   if (-not (Test-Path $archivePath)) { Die "cached archive missing: $archivePath; remove $RuntimeDir and re-run ensure" }
   Info 'verifying the cached archive (no download)'
   if ((Get-Sha256 $archivePath) -ne $meta.archiveSha256) { Die "cached archive is corrupted: $archivePath; remove $RuntimeDir and re-run ensure" }
-  Assert-Runtime $RuntimeHome
+  Info ("runtime " + ((Assert-Runtime $RuntimeHome) | ConvertTo-Json -Compress))
   Info "cache valid, no download: $RuntimeDir"
 }
 
