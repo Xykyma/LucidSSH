@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { Buffer } from 'node:buffer'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { fileURLToPath, URL } from 'node:url'
-import { credentialPresence, removalDisposition } from './run-evidence.mjs'
+import { fileURLToPath, pathToFileURL, URL } from 'node:url'
+import {
+  checkSshDirectory, credentialPresence, removalDisposition, removeSshContainers, removeSshNetworks,
+  sshContainerPlan, sshNetworkPlan, withSshRunLock
+} from './run-evidence.mjs'
+import { ensureImage } from './ssh/stand.mjs'
 
 const script = fileURLToPath(new URL('./run-evidence.mjs', import.meta.url))
 const sha = '0123456789abcdef0123456789abcdef01234567'
@@ -32,6 +38,46 @@ function command(operation, run, ...args) {
     encoding: 'utf8'
   })
 }
+
+test('cleanup and competing SSH operations cannot run while an SSH start owns the run', async (t) => {
+  const { run } = fixture(t)
+  await withSshRunLock(run, async () => {
+    const cleanup = command('dry-run', run)
+    assert.equal(cleanup.status, 1)
+    assert.match(cleanup.stderr, /ssh-run-busy/)
+    await assert.rejects(withSshRunLock(run, () => assert.fail('must-not-enter-run')), /ssh-run-busy/)
+  })
+  assert.equal(command('dry-run', run).status, 0)
+})
+
+test('Electron process proof and SSH resource records respect the same evidence lock', async (t) => {
+  const { run } = fixture(t)
+  await withSshRunLock(join(run, 'resources.json'), () => {
+    assert.match(command('process', run).stderr, /ssh-run-busy/)
+    assert.match(command('ssh-record', run, 'e30=').stderr, /ssh-run-busy/)
+  })
+  assert.doesNotMatch(command('process', run).stderr, /ssh-run-busy/)
+  assert.match(command('ssh-record', run, 'e30=').stderr, /invalid-ssh-record/)
+})
+
+test('the run can be recovered after the process holding the SSH lock is interrupted', { timeout: 5000 }, async (t) => {
+  const { run } = fixture(t)
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { withSshRunLock } from ${JSON.stringify(pathToFileURL(script).href)}
+    await withSshRunLock(process.argv[1], () => {
+      process.stdout.write('locked\\n')
+      return new Promise(() => {})
+    })
+  `, run], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+  t.after(() => holder.kill())
+  const [ready] = await once(holder.stdout, 'data')
+  assert.equal(ready.toString().trim(), 'locked')
+  const ended = once(holder, 'exit')
+  holder.kill()
+  await ended
+  assert.equal(command('dry-run', run).status, 0)
+  assert.equal(existsSync(join(run, 'launch.active')), false)
+})
 
 test('a change in a synthetic protected profile blocks the run and preserves hashes only', (t) => {
   const { run, protectedRoot } = fixture(t)
@@ -190,6 +236,289 @@ test('cleanup does not adopt a run created under the old credential protocol', (
   const result = command('dry-run', run)
   assert.equal(result.status, 1)
   assert.match(result.stderr, /run-identity-mismatch/)
+})
+
+test('SSH stand accounting rejects foreign records and never stores secrets', (t) => {
+  const { run } = fixture(t)
+  const runId = basename(run)
+  const base = {
+    containerId: 'a'.repeat(64), containerName: `lucidssh-qa-${runId}`,
+    dockerContext: 'desktop-linux', dockerEndpoint: 'npipe:////./pipe/dockerDesktopLinuxEngine',
+    daemonId: '01234567-abcd-4567-abcd-0123456789ab',
+    labels: { project: 'lucidssh-qa', runId },
+    imageId: `sha256:${'b'.repeat(64)}`,
+    recipeSha256: 'd'.repeat(64), endpoint: { host: '127.0.0.1', port: 23456 }
+  }
+  const record = (payload) => command('ssh-record', run, Buffer.from(JSON.stringify(payload)).toString('base64'))
+  const created = record({ state: 'created', ...base })
+  assert.equal(created.status, 0, created.stderr)
+  assert.equal(JSON.parse(command('ssh-get', run).stdout).state, 'created')
+  assert.match(record({ state: 'created', ...base }).stderr, /ssh-record-exists/)
+
+  const ready = {
+    state: 'ready', fingerprint: `SHA256:${'A'.repeat(43)}`, verifiedAt: '2026-12-15T10:00:00.000Z',
+    clientKeyPath: 'volatile/ssh/client_ed25519', passwordFile: 'volatile/ssh/synthetic-password',
+    unprivilegedUid: 10001, username: 'qa', verifiedAuth: ['password', 'key']
+  }
+  assert.match(record(ready).stderr, /ssh-stand-file-missing/)
+  writeFileSync(join(run, 'volatile', 'ssh', 'client_ed25519'), 'synthetic key')
+  writeFileSync(join(run, 'volatile', 'ssh', 'synthetic-password'), 'synthetic password')
+  assert.match(record({ ...ready, secret: 'must-not-be-written' }).stderr, /invalid-ssh-record/)
+  assert.doesNotMatch(readFileSync(join(run, 'resources.json'), 'utf8'), /must-not-be-written/)
+  assert.equal(record(ready).status, 0)
+  const plan = JSON.parse(command('dry-run', run).stdout)
+  const saved = JSON.parse(readFileSync(plan.plan, 'utf8'))
+  assert.equal(saved.containers.length, 1)
+  assert.equal(saved.containers[0].id, base.containerId)
+  assert.equal(saved.containers[0].context, base.dockerContext)
+  assert.deepEqual(saved.containers[0].labels, base.labels)
+  assert.equal(saved.containers[0].fingerprint, ready.fingerprint)
+  assert.equal(record({ state: 'removed' }).status, 0)
+  const after = JSON.parse(command('dry-run', run).stdout)
+  assert.deepEqual(JSON.parse(readFileSync(after.plan, 'utf8')).containers, [])
+})
+
+test('SSH provisioning records intent before a container ID is available', (t) => {
+  const { run } = fixture(t)
+  const runId = basename(run)
+  const intent = {
+    state: 'allocating', containerId: null, containerName: `lucidssh-qa-${runId}`,
+    dockerContext: 'desktop-linux', dockerEndpoint: 'npipe:////./pipe/dockerDesktopLinuxEngine',
+    daemonId: '01234567-abcd-4567-abcd-0123456789ab',
+    labels: { project: 'lucidssh-qa', runId },
+    imageId: `sha256:${'b'.repeat(64)}`,
+    recipeSha256: 'd'.repeat(64), endpoint: { host: '127.0.0.1', port: 23456 }
+  }
+  const recorded = command('ssh-record', run, Buffer.from(JSON.stringify(intent)).toString('base64'))
+  assert.equal(recorded.status, 0, recorded.stderr)
+  assert.equal(JSON.parse(command('ssh-get', run).stdout).state, 'allocating')
+  const resourcesPath = join(run, 'resources.json')
+  const context = {
+    run, resourcesPath, evidence: join(run, 'evidence'), resources: JSON.parse(readFileSync(resourcesPath, 'utf8'))
+  }
+  const id = 'a'.repeat(64)
+  const created = {
+    Id: id, Name: `/${intent.containerName}`, Image: intent.imageId,
+    Config: { Labels: intent.labels },
+    HostConfig: { Privileged: false, NetworkMode: 'bridge',
+      PortBindings: { '22/tcp': [{ HostIp: '127.0.0.1', HostPort: '23456' }] } },
+    State: { Running: false }
+  }
+  let present = true
+  const api = {
+    identify: () => ({ endpoint: intent.dockerEndpoint, daemonId: intent.daemonId }),
+    inspect: (_endpoint, handle) => present && [intent.containerName, id].includes(handle) ? created : null,
+    remove: (_endpoint, handle) => { assert.equal(handle, id); present = false }
+  }
+  assert.throws(() => sshContainerPlan(context, {
+    ...api, inspect: () => ({ ...created, Config: { Labels: { ...intent.labels, runId: 'foreign' } } })
+  }), /ssh-container-mismatch/)
+  const plan = sshContainerPlan(context, api)
+  assert.equal(plan[0].id, id)
+  assert.equal(plan[0].state, 'allocating')
+  removeSshContainers(context, plan, api)
+  assert.equal(context.resources.ssh.state, 'removed')
+  assert.equal(context.resources.ssh.containerId, id)
+})
+
+test('SSH provisioning refuses an identically spelled path on a different mount', (t) => {
+  const { run } = fixture(t)
+  const sshDirectory = join(run, 'volatile', 'ssh')
+  assert.equal(checkSshDirectory(run, owner, []), sshDirectory)
+  assert.throws(() => checkSshDirectory(run, owner, [sshDirectory]), /mounted-path/)
+})
+
+test('SSH cleanup recovers a network created before its ID was recorded and refuses foreign endpoints', (t) => {
+  const { run } = fixture(t)
+  const runId = basename(run)
+  const name = `lucidssh-qa-${runId}`
+  const daemon = { endpoint: 'unix:///var/run/docker.sock', daemonId: '01234567-abcd-4567-abcd-0123456789ab' }
+  const labels = { project: 'lucidssh-qa', runId }
+  const metadata = {
+    state: 'allocating', containerName: name, containerId: null, networkId: null, networkGateway: null,
+    dockerContext: 'default', dockerEndpoint: daemon.endpoint, daemonId: daemon.daemonId, labels,
+    imageId: `sha256:${'b'.repeat(64)}`, recipeSha256: 'd'.repeat(64), endpoint: { host: '127.0.0.1', port: 23456 }
+  }
+  assert.equal(command('ssh-record', run, Buffer.from(JSON.stringify(metadata)).toString('base64')).status, 0)
+  const resourcesPath = join(run, 'resources.json')
+  const context = {
+    run, resourcesPath, evidence: join(run, 'evidence'), resources: JSON.parse(readFileSync(resourcesPath, 'utf8'))
+  }
+  const id = 'a'.repeat(64)
+  let present = true
+  const network = {
+    Id: id, Name: name, Labels: labels, Driver: 'bridge', Scope: 'local', Internal: false, EnableIPv6: false,
+    IPAM: { Config: [{ Gateway: '172.22.0.1' }] },
+    Options: {
+      'com.docker.network.bridge.enable_icc': 'false',
+      'com.docker.network.bridge.gateway_mode_ipv4': 'nat',
+      'com.docker.network.bridge.host_binding_ipv4': '127.0.0.1'
+    }
+  }
+  const api = {
+    identify: () => daemon,
+    inspectNetwork: (_endpoint, handle) => present && [name, id].includes(handle) ? network : null,
+    removeNetwork: (_endpoint, handle) => { assert.equal(handle, id); present = false }
+  }
+  const plan = sshNetworkPlan(context, null, api)
+  assert.equal(plan[0].id, id)
+  const inFlight = {
+    ...context, resources: {
+      ...context.resources, ssh: { ...metadata, networkId: id, networkGateway: '172.22.0.1', containerRequested: true }
+    }
+  }
+  assert.deepEqual(sshNetworkPlan(inFlight, null, api), [])
+  assert.equal(present, true)
+  const advance = (payload) => command('ssh-record', run, Buffer.from(JSON.stringify(payload)).toString('base64'))
+  assert.equal(advance({ state: 'network-created', networkId: id, networkGateway: '172.22.0.1' }).status, 0)
+  assert.equal(advance({ state: 'container-refused' }).status, 1)
+  assert.equal(advance({ state: 'container-requested' }).status, 0)
+  assert.equal(advance({ state: 'container-refused' }).status, 0)
+  inFlight.resources = JSON.parse(readFileSync(resourcesPath, 'utf8'))
+  assert.equal(sshNetworkPlan(inFlight, null, api)[0].id, id)
+  // Restore the pre-acknowledgment view to exercise recovery of the original network intent.
+  assert.throws(() => removeSshNetworks(context, plan, {
+    ...api, inspectNetwork: () => ({ ...network, Containers: { foreign: {} } })
+  }), /ssh-network-mismatch/)
+  assert.equal(present, true)
+  assert.throws(() => removeSshNetworks(context, plan, {
+    ...api, removeNetwork(endpoint, handle) {
+      api.removeNetwork(endpoint, handle)
+      throw new Error('interrupted after delete')
+    }
+  }), /interrupted after delete/)
+  assert.equal(JSON.parse(readFileSync(resourcesPath, 'utf8')).ssh.networkId, id)
+  removeSshNetworks(context, sshNetworkPlan(context, null, api), api)
+  assert.equal(context.resources.ssh.state, 'removed')
+  assert.equal(context.resources.ssh.networkId, id)
+})
+
+test('SSH image reuse only inspects the image ID returned by a local build', async (t) => {
+  const { run } = fixture(t)
+  const daemon = { endpoint: 'unix:///var/run/docker.sock', daemonId: '01234567-abcd-4567-abcd-0123456789ab' }
+  const image = {
+    Id: `sha256:${'b'.repeat(64)}`, Os: 'linux', Architecture: 'amd64',
+    Config: { Entrypoint: ['/usr/local/bin/lucidssh-entrypoint'], Cmd: ['serve'] }
+  }
+  let builds = 0
+  const api = {
+    docker: (_endpoint, args) => {
+      assert.equal(args[0], 'build')
+      assert.equal(args.includes('-t'), false)
+      builds++
+      return { status: 0, stdout: image.Id }
+    },
+    inspect: (_endpoint, kind, id) => {
+      assert.equal(kind, 'image')
+      assert.equal(id, image.Id)
+      return image
+    }
+  }
+  const first = await ensureImage(run, owner, daemon, api)
+  const second = await ensureImage(run, owner, daemon, api)
+  assert.equal(first.id, image.Id)
+  assert.equal(second.id, image.Id)
+  assert.equal(builds, 1)
+  await assert.rejects(ensureImage(run, owner, daemon, {
+    ...api, inspect: () => ({ ...image, Id: `sha256:${'c'.repeat(64)}` })
+  }), /image-identity-mismatch/)
+})
+
+test('SSH stand accounting refuses mismatched labels and paths', (t) => {
+  const { run } = fixture(t)
+  const runId = basename(run)
+  const base = {
+    state: 'created', containerId: 'a'.repeat(64), containerName: `lucidssh-qa-${runId}`,
+    dockerContext: 'desktop-linux', dockerEndpoint: 'unix:///var/run/docker.sock',
+    daemonId: '01234567-abcd-4567-abcd-0123456789ab',
+    labels: { project: 'lucidssh-qa', runId },
+    imageId: `sha256:${'b'.repeat(64)}`,
+    recipeSha256: 'd'.repeat(64), endpoint: { host: '127.0.0.1', port: 23456 }
+  }
+  const record = (payload) => command('ssh-record', run, Buffer.from(JSON.stringify(payload)).toString('base64'))
+  assert.match(record({ ...base, labels: { project: 'lucidssh-qa', runId: 'other' } }).stderr, /invalid-ssh-record/)
+  assert.match(record({ ...base, dockerEndpoint: 'tcp://127.0.0.1:2375' }).stderr, /invalid-ssh-record/)
+  assert.match(record({ ...base, dockerEndpoint: 'unix://host/socket' }).stderr, /invalid-ssh-record/)
+  assert.match(record({ ...base, endpoint: { host: '0.0.0.0', port: 23456 } }).stderr, /invalid-ssh-record/)
+  assert.match(record({ ...base, labels: { project: 'lucidssh-qa', runId, extra: 'x' } }).stderr, /invalid-ssh-record/)
+  assert.equal(command('ssh-get', run).stdout.trim(), 'null')
+})
+
+test('SSH cleanup removes only the exact owned container and refuses a changed one', (t) => {
+  const setup = () => {
+    const { run } = fixture(t)
+    const runId = basename(run)
+    const base = {
+      state: 'created', containerId: 'a'.repeat(64), containerName: `lucidssh-qa-${runId}`,
+      dockerContext: 'desktop-linux', dockerEndpoint: 'npipe:////./pipe/dockerDesktopLinuxEngine',
+      daemonId: '01234567-abcd-4567-abcd-0123456789ab',
+      labels: { project: 'lucidssh-qa', runId },
+      imageId: `sha256:${'b'.repeat(64)}`,
+      recipeSha256: 'd'.repeat(64), endpoint: { host: '127.0.0.1', port: 23456 }
+    }
+    const encoded = Buffer.from(JSON.stringify(base)).toString('base64')
+    assert.equal(command('ssh-record', run, encoded).status, 0)
+    const resourcesPath = join(run, 'resources.json')
+    const context = {
+      run, resourcesPath, evidence: join(run, 'evidence'),
+      resources: JSON.parse(readFileSync(resourcesPath, 'utf8'))
+    }
+    const item = {
+      id: base.containerId, name: base.containerName, context: base.dockerContext,
+      dockerEndpoint: base.dockerEndpoint, daemonId: base.daemonId, labels: base.labels, imageId: base.imageId,
+      endpoint: base.endpoint, fingerprint: null, state: 'created'
+    }
+    const inspect = {
+      Id: base.containerId, Name: `/${base.containerName}`, Image: base.imageId,
+      Config: { Labels: base.labels, ExposedPorts: { '22/tcp': {} } },
+      HostConfig: {
+        PortBindings: { '22/tcp': [{ HostIp: '127.0.0.1', HostPort: String(base.endpoint.port) }] },
+        Privileged: false, NetworkMode: 'bridge', PublishAllPorts: false, Binds: []
+      },
+      Mounts: [], NetworkSettings: { Ports: {} }, State: { Running: false }
+    }
+    return { base, context, item, inspect }
+  }
+
+  const owned = setup()
+  assert.throws(() => removeSshContainers(owned.context, [owned.item], {
+    identify: () => ({ endpoint: 'npipe:////./pipe/other' }),
+    inspect: () => { throw new Error('must-not-inspect-unidentified-daemon') },
+    remove: () => { throw new Error('must-not-remove') }
+  }), /docker-daemon-changed/)
+  assert.throws(() => removeSshContainers(owned.context, [owned.item], {
+    identify: () => ({ endpoint: owned.base.dockerEndpoint, daemonId: 'new-daemon-with-same-socket' }),
+    inspect: () => { throw new Error('must-not-inspect-unidentified-daemon') }
+  }), /docker-daemon-changed/)
+  assert.equal(JSON.parse(readFileSync(owned.context.resourcesPath, 'utf8')).ssh.state, 'created')
+  const removed = []
+  let present = true
+  removeSshContainers(owned.context, [owned.item], {
+    identify: () => ({ endpoint: owned.base.dockerEndpoint, daemonId: owned.base.daemonId }),
+    inspect: () => present ? owned.inspect : null,
+    remove: (contextName, id) => { removed.push([contextName, id]); present = false }
+  })
+  assert.deepEqual(removed, [[owned.base.dockerEndpoint, owned.base.containerId]])
+  assert.equal(JSON.parse(readFileSync(owned.context.resourcesPath, 'utf8')).ssh.state, 'removed')
+
+  const foreign = setup()
+  const foreignRemoved = []
+  const foreignInspect = globalThis.structuredClone(foreign.inspect)
+  foreignInspect.HostConfig.PortBindings['22/tcp'][0].HostIp = '0.0.0.0'
+  assert.throws(() => removeSshContainers(foreign.context, [foreign.item], {
+    identify: () => ({ endpoint: foreign.base.dockerEndpoint, daemonId: foreign.base.daemonId }),
+    inspect: () => foreignInspect,
+    remove: () => foreignRemoved.push('must-not-remove')
+  }), /ssh-container-mismatch/)
+  assert.deepEqual(foreignRemoved, [])
+  assert.equal(JSON.parse(readFileSync(foreign.context.resourcesPath, 'utf8')).ssh.state, 'created')
+  removeSshContainers(foreign.context, [foreign.item], {
+    identify: () => ({ endpoint: foreign.base.dockerEndpoint, daemonId: foreign.base.daemonId }),
+    inspect: () => null,
+    remove: () => foreignRemoved.push('must-not-remove')
+  })
+  assert.deepEqual(foreignRemoved, [])
+  assert.equal(JSON.parse(readFileSync(foreign.context.resourcesPath, 'utf8')).ssh.state, 'removed')
 })
 
 test('main process proof requires an empty host database', (t) => {

@@ -7,7 +7,11 @@ import {
   readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { createServer, isIPv4 } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
+import {
+  dockerAt, identifyDocker, inspectDocker, isLocalDockerEndpoint, validateInspect, validateSshNetwork
+} from './ssh/docker.mjs'
 
 const windows = process.platform === 'win32'
 const runName = /^\d{8}T\d{6}Z-[a-f0-9]{12}-[a-f0-9-]{36}$/
@@ -195,6 +199,58 @@ function acquire({ run }, kind) {
 function release(lock, kind) {
   unlinkSync(join(lock, kind))
   rmdirSync(lock)
+}
+
+export function checkSshDirectory(run, owner, mounts = mountedPaths()) {
+  const context = openRun(run, owner)
+  requireCondition(checkVolatile(context), 'ssh-directory-missing')
+  assertNoNestedMount(context.volatile, mounts)
+  const path = join(context.volatile, 'ssh')
+  requireCondition(checkPath(path).isDirectory(), 'ssh-directory-missing')
+  return path
+}
+
+export async function useSshImage(run, owner, daemonId, recipeSha, acquireImage) {
+  openRun(run, owner)
+  const cache = join(dirname(dirname(run)), 'ssh-images')
+  checkPath(cache, true)
+  mkdirSync(cache, { mode: 0o700, recursive: true })
+  requireCondition(checkPath(cache).isDirectory(), 'invalid-ssh-image-cache')
+  assertNoNestedMount(cache, mountedPaths())
+  const receipt = join(cache, `${digest(daemonId)}-${recipeSha}.json`)
+  return withSshRunLock(receipt, () => {
+    const previous = checkPath(receipt, true)
+    if (previous) requireCondition(previous.isFile() && previous.nlink === 1n, 'invalid-ssh-image-cache')
+    const id = previous ? json(receipt).id : null
+    requireCondition(id === null || typeof id === 'string' && /^sha256:[a-f0-9]{64}$/.test(id),
+      'invalid-ssh-image-cache')
+    const verifiedId = acquireImage(id)
+    requireCondition(typeof verifiedId === 'string' && /^sha256:[a-f0-9]{64}$/.test(verifiedId),
+      'invalid-ssh-image-cache')
+    if (verifiedId !== id) writeJson(receipt, { id: verifiedId })
+    return verifiedId
+  })
+}
+
+export async function withSshRunLock(run, action) {
+  const key = `lucidssh-qa-${digest(pathKey(run)).slice(0, 40)}`
+  // Both IPC endpoints are released by the OS even if the command is interrupted.
+  const address = windows ? `\\\\.\\pipe\\${key}` : `\0${key}`
+  const server = createServer((socket) => socket.destroy())
+  try {
+    await new Promise((resolveListen, reject) => {
+      server.once('error', reject)
+      server.listen(address, resolveListen)
+    })
+  } catch (error) {
+    if (error.code === 'EADDRINUSE') throw new Error('ssh-run-busy', { cause: error })
+    throw error
+  }
+  try {
+    return await action()
+  } finally {
+    await new Promise((resolveClose) => server.close(resolveClose))
+  }
 }
 
 function git(work, ...args) {
@@ -386,6 +442,252 @@ function snapshot({ resources, evidence }, phase) {
   requireCondition(ok, 'protected-snapshot-incomplete-or-changed')
 }
 
+function exactKeys(object, keys) {
+  return object && typeof object === 'object' && !Array.isArray(object) &&
+    Object.keys(object).length === keys.length && keys.every((key) => Object.hasOwn(object, key))
+}
+
+function validateSshBase(resources, record) {
+  const expectedLabels = { project: 'lucidssh-qa', runId: resources.runId }
+  requireCondition((record.containerId === null && record.state === 'allocating' ||
+      typeof record.containerId === 'string' && /^[a-f0-9]{64}$/.test(record.containerId)) &&
+    record.containerName === `lucidssh-qa-${resources.runId}` &&
+    typeof record.dockerContext === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(record.dockerContext) &&
+    isLocalDockerEndpoint(record.dockerEndpoint) &&
+    typeof record.daemonId === 'string' && /^[A-Za-z0-9:-]{16,128}$/.test(record.daemonId) &&
+    exactKeys(record.labels, ['project', 'runId']) && record.labels.project === expectedLabels.project &&
+    record.labels.runId === expectedLabels.runId &&
+    /^sha256:[a-f0-9]{64}$/.test(record.imageId) &&
+    /^[a-f0-9]{64}$/.test(record.recipeSha256) &&
+    exactKeys(record.endpoint, ['host', 'port']) && record.endpoint.host === '127.0.0.1' &&
+    Number.isInteger(record.endpoint.port) && record.endpoint.port >= 1 && record.endpoint.port <= 65535,
+    'invalid-ssh-record')
+  if (Object.hasOwn(record, 'networkId')) {
+    requireCondition(record.networkId === null && record.networkGateway === null && record.state === 'allocating' ||
+      typeof record.networkId === 'string' && /^[a-f0-9]{64}$/.test(record.networkId) &&
+      isIPv4(record.networkGateway), 'invalid-ssh-record')
+  }
+}
+
+function validateSshRecord(run, resources, payload) {
+  const states = ['allocating', 'network-created', 'container-requested', 'container-refused', 'created', 'ready', 'removed']
+  requireCondition(payload && states.includes(payload.state), 'invalid-ssh-record')
+  const baseKeys = [
+    'containerId', 'containerName', 'dockerContext', 'dockerEndpoint', 'daemonId', 'labels', 'imageId',
+    'recipeSha256', 'endpoint'
+  ]
+  const readyKeys = [
+    'fingerprint', 'verifiedAt', 'clientKeyPath', 'passwordFile', 'unprivilegedUid', 'username', 'verifiedAuth'
+  ]
+  const existing = resources.ssh ?? null
+  if (existing && (payload.state === 'allocating' ||
+      payload.state === 'created' && existing.state !== 'allocating')) {
+    throw new Error('ssh-record-exists')
+  }
+  const expectedKeys = {
+    allocating: ['state', ...baseKeys, ...(Object.hasOwn(payload, 'networkId') ? ['networkId', 'networkGateway'] : [])],
+    'network-created': ['state', 'networkId', 'networkGateway'],
+    'container-requested': ['state'],
+    'container-refused': ['state'],
+    created: existing ? ['state', 'containerId'] : ['state', ...baseKeys],
+    ready: ['state', ...readyKeys],
+    removed: ['state']
+  }
+  requireCondition(exactKeys(payload, expectedKeys[payload.state]), 'invalid-ssh-record')
+  const now = new Date().toISOString()
+  if (!existing && (payload.state === 'allocating' || payload.state === 'created')) {
+    validateSshBase(resources, payload)
+    return { ...payload, createdAt: now, updatedAt: now }
+  }
+  requireCondition(existing, 'invalid-ssh-record')
+  validateSshBase(resources, existing)
+  if (payload.state === 'network-created') {
+    requireCondition(existing.state === 'allocating' && existing.networkId === null &&
+      typeof payload.networkId === 'string' && /^[a-f0-9]{64}$/.test(payload.networkId), 'invalid-ssh-record')
+    const record = { ...existing, networkId: payload.networkId, networkGateway: payload.networkGateway,
+      containerRequested: false, updatedAt: now }
+    validateSshBase(resources, record)
+    return record
+  }
+  if (payload.state === 'container-requested' || payload.state === 'container-refused') {
+    const requested = payload.state === 'container-requested'
+    requireCondition(existing.state === 'allocating' && existing.networkId &&
+      existing.containerRequested === !requested, 'invalid-ssh-record')
+    return { ...existing, containerRequested: requested, updatedAt: now }
+  }
+  if (payload.state === 'created') {
+    const record = { ...existing, ...payload, updatedAt: now }
+    validateSshBase(resources, record)
+    return record
+  }
+  if (payload.state === 'removed') {
+    requireCondition(existing.state !== 'allocating', 'ssh-allocation-unconfirmed')
+    return { ...existing, state: 'removed', updatedAt: now }
+  }
+  requireCondition(existing.state === 'created', 'invalid-ssh-record')
+  requireCondition(/^SHA256:[A-Za-z0-9+/]{43}$/.test(payload.fingerprint) &&
+    typeof payload.verifiedAt === 'string' && !Number.isNaN(Date.parse(payload.verifiedAt)) &&
+    new Date(payload.verifiedAt).toISOString() === payload.verifiedAt &&
+    payload.clientKeyPath === 'volatile/ssh/client_ed25519' &&
+    payload.passwordFile === 'volatile/ssh/synthetic-password' &&
+    Number.isInteger(payload.unprivilegedUid) && payload.unprivilegedUid > 0 && payload.unprivilegedUid <= 65535 &&
+    payload.username === 'qa' && Array.isArray(payload.verifiedAuth) && payload.verifiedAuth.length === 2 &&
+    payload.verifiedAuth[0] === 'password' && payload.verifiedAuth[1] === 'key', 'invalid-ssh-record')
+  for (const relativePath of [payload.clientKeyPath, payload.passwordFile]) {
+    const entry = checkPath(join(run, relativePath), true)
+    requireCondition(entry && entry.isFile() && entry.nlink === 1n, 'ssh-stand-file-missing')
+  }
+  return { ...existing, ...payload, updatedAt: now }
+}
+
+function sshRecord(context, [payloadBase64]) {
+  const payload = JSON.parse(Buffer.from(payloadBase64, 'base64').toString('utf8'))
+  const record = validateSshRecord(context.run, context.resources, payload)
+  saveSshRecord(context, record)
+  return record
+}
+
+function saveSshRecord(context, record) {
+  writeJson(context.resourcesPath, { ...context.resources, ssh: record })
+  writeJson(join(context.evidence, 'ssh-stand.json'), record)
+  context.resources.ssh = record
+}
+
+function sshGet(context) {
+  return context.resources.ssh ?? null
+}
+
+export function sshContainerPlan(context, api = dockerContainerApi) {
+  const { ssh } = context.resources
+  if (!ssh || ssh.state === 'removed' || ssh.containerRemoved || ssh.networkId === null ||
+      ssh.containerRequested === false) return []
+  validateSshBase(context.resources, ssh)
+  let id = ssh.containerId
+  if (!id) {
+    const daemon = identifiedSshDaemon(ssh, api)
+    const found = api.inspect(daemon.endpoint, ssh.containerName)
+    // Keep an unresolved intent even when the interrupted Docker request has not materialized yet.
+    if (!found) return []
+    id = found.Id
+    requireCondition(typeof id === 'string' && /^[a-f0-9]{64}$/.test(id), 'ssh-container-mismatch')
+    validateSshContainer(found, ssh, id)
+  }
+  return [{
+    id, name: ssh.containerName, context: ssh.dockerContext,
+    dockerEndpoint: ssh.dockerEndpoint, daemonId: ssh.daemonId, labels: ssh.labels, imageId: ssh.imageId,
+    endpoint: ssh.endpoint, fingerprint: ssh.fingerprint ?? null, state: ssh.state
+  }]
+}
+
+export function sshNetworkPlan(context, containerId, api = dockerContainerApi) {
+  const { ssh } = context.resources
+  if (!ssh || !Object.hasOwn(ssh, 'networkId') || ssh.state === 'removed' || ssh.networkRemoved ||
+      awaitingSshContainer(ssh, containerId)) return []
+  validateSshBase(context.resources, ssh)
+  const daemon = identifiedSshDaemon(ssh, api)
+  const inspect = api.inspectNetwork(daemon.endpoint, ssh.networkId ?? ssh.containerName)
+  if (!inspect && !ssh.networkId) return []
+  const id = ssh.networkId ?? inspect.Id
+  const gateway = inspect ? validateSshNetwork(inspect, {
+    name: ssh.containerName, id, runId: ssh.labels.runId, containerId: containerId ?? ssh.containerId
+  }) : ssh.networkGateway
+  requireCondition(!ssh.networkGateway || ssh.networkGateway === gateway, 'ssh-network-mismatch')
+  return [{
+    id, name: ssh.containerName, context: ssh.dockerContext, dockerEndpoint: ssh.dockerEndpoint,
+    daemonId: ssh.daemonId, labels: ssh.labels, gateway
+  }]
+}
+
+function awaitingSshContainer(ssh, containerId) {
+  return ssh?.state === 'allocating' && !ssh.containerRemoved &&
+    ssh.containerRequested !== false && !!ssh.networkId && !containerId
+}
+
+function identifiedSshDaemon(ssh, api) {
+  const daemon = api.identify(ssh.dockerContext)
+  requireCondition(ssh.daemonId && daemon.endpoint === ssh.dockerEndpoint &&
+    daemon.daemonId === ssh.daemonId, 'docker-daemon-changed')
+  return daemon
+}
+
+function validateSshContainer(inspect, ssh, id) {
+  validateInspect(inspect, {
+    id, name: ssh.containerName, imageId: ssh.imageId, port: ssh.endpoint.port, runId: ssh.labels.runId,
+    networkName: ssh.networkId ? ssh.containerName : undefined, networkId: ssh.networkId, gateway: ssh.networkGateway
+  })
+}
+
+const dockerContainerApi = {
+  identify: identifyDocker,
+  inspect(endpoint, id) {
+    return inspectDocker(endpoint, 'container', id)
+  },
+  remove(endpoint, id) {
+    dockerAt(endpoint, ['rm', '--force', id], { timeout: 30000 })
+  },
+  inspectNetwork(endpoint, id) {
+    return inspectDocker(endpoint, 'network', id)
+  },
+  removeNetwork(endpoint, id) {
+    dockerAt(endpoint, ['network', 'rm', id], { timeout: 30000 })
+  }
+}
+
+export function removeSshContainers(context, containers, api = dockerContainerApi) {
+  for (const item of containers) {
+    const { ssh } = context.resources
+    requireCondition(ssh && ssh.state !== 'removed' && (!ssh.containerId || ssh.containerId === item.id) &&
+      ssh.containerName === item.name && ssh.dockerContext === item.context &&
+      ssh.dockerEndpoint === item.dockerEndpoint && ssh.daemonId === item.daemonId &&
+      ssh.imageId === item.imageId && JSON.stringify(ssh.labels) === JSON.stringify(item.labels),
+      'ssh-container-record-mismatch')
+    const daemon = identifiedSshDaemon(ssh, api)
+    const inspect = api.inspect(daemon.endpoint, item.id)
+    if (inspect) {
+      validateSshContainer(inspect, ssh, item.id)
+      if (!ssh.containerId) {
+        const adopted = { ...ssh, containerId: item.id, state: 'created', updatedAt: new Date().toISOString() }
+        saveSshRecord(context, adopted)
+      }
+      api.remove(daemon.endpoint, item.id)
+      requireCondition(api.inspect(daemon.endpoint, item.id) === null, 'ssh-container-remove-failed')
+    }
+    identifiedSshDaemon(ssh, api)
+    const current = context.resources.ssh
+    requireCondition(current.containerId, 'ssh-allocation-unconfirmed')
+    const state = current.networkId && !current.networkRemoved ? current.state : 'removed'
+    saveSshRecord(context, { ...current, state, containerRemoved: true, updatedAt: new Date().toISOString() })
+  }
+}
+
+export function removeSshNetworks(context, networks, api = dockerContainerApi) {
+  for (const item of networks) {
+    const { ssh } = context.resources
+    requireCondition(ssh && !ssh.networkRemoved && (!ssh.networkId || ssh.networkId === item.id) &&
+      item.context === ssh.dockerContext && item.dockerEndpoint === ssh.dockerEndpoint &&
+      item.daemonId === ssh.daemonId && item.name === ssh.containerName, 'ssh-network-record-mismatch')
+    const daemon = identifiedSshDaemon(ssh, api)
+    const inspect = api.inspectNetwork(daemon.endpoint, item.id)
+    if (inspect) {
+      const gateway = validateSshNetwork(inspect, { name: item.name, id: item.id, runId: ssh.labels.runId })
+      requireCondition(gateway === item.gateway, 'ssh-network-mismatch')
+      if (!ssh.networkId || ssh.containerRequested === false) {
+        saveSshRecord(context, { ...ssh, networkId: item.id, networkGateway: gateway,
+          containerRemoved: true, updatedAt: new Date().toISOString() })
+      }
+      api.removeNetwork(daemon.endpoint, item.id)
+      requireCondition(!api.inspectNetwork(daemon.endpoint, item.id), 'ssh-network-remove-failed')
+    } else {
+      requireCondition(ssh.networkId, 'ssh-allocation-unconfirmed')
+    }
+    identifiedSshDaemon(ssh, api)
+    const current = context.resources.ssh
+    const state = current.containerRemoved ? 'removed' : current.state
+    saveSshRecord(context, { ...current, networkId: item.id, networkGateway: item.gateway,
+      networkRemoved: true, state, updatedAt: new Date().toISOString() })
+  }
+}
+
 function cleanupPlan(context) {
   const { run, resources, volatile } = context
   const base = checkVolatile(context)
@@ -403,8 +705,15 @@ function cleanupPlan(context) {
   }
   const receiptPath = join(run, receiptName)
   const receipt = checkPath(receiptPath, true) ? json(receiptPath) : null
+  const containers = sshContainerPlan(context)
+  const ssh = resources.ssh
+  const pendingContainer = awaitingSshContainer(ssh, containers[0]?.id)
+  const networks = sshNetworkPlan(context, containers[0]?.id)
   const plan = {
     runId: resources.runId, owner: resources.owner, entries,
+    containers, networks,
+    sshAllocationPending: !!pendingContainer ||
+      (ssh?.state === 'allocating' && ssh.networkId === null && networks.length === 0),
     manual: receipt && receipt.state !== 'removed' ? [{
       kind: 'windows-portable-credential', receipt: receiptName, sha256: hashFile(receiptPath)
     }] : [],
@@ -456,39 +765,43 @@ function requireApprovedPlan(context, confirmation, plan) {
 }
 
 function cleanup(context, confirmation) {
-  const lock = acquire(context, 'cleanup')
-  try {
-    const path = join(context.evidence, 'cleanup-plan.json')
-    const result = join(context.evidence, 'cleanup-result.json')
-    const plan = cleanupPlan(context)
-    if (!confirmation) {
-      writeJson(path, plan)
-      return { plan: path, entries: plan.entries.length, manual: plan.manual.length, sha256: plan.sha256 }
-    }
-    if (plan.entries.length === 0 && checkPath(result, true) && json(result).sha256 === confirmation) {
-      return { removed: 0, alreadyClean: true }
-    }
-    requireApprovedPlan(context, confirmation, plan)
-    requireCondition(plan.manual.length === 0, 'qa-credential-cleanup-pending')
-    const directories = new Map([[context.run, identity(checkPath(context.run))]])
-    const nextLinks = new Map()
-    const lastLink = new Map()
-    for (const { path, identity, type } of plan.entries) {
-      if (type === 'directory') directories.set(join(context.run, path), identity)
-      if (type === 'file') {
-        if (lastLink.has(identity)) nextLinks.set(lastLink.get(identity), path)
-        lastLink.set(identity, path)
-      }
-    }
-    const remainingVersions = new Map()
-    for (const entry of plan.entries) {
-      removePlannedEntry(context.run, entry, directories, remainingVersions, nextLinks.get(entry.path))
-    }
-    writeJson(result, { utc: new Date().toISOString(), sha256: confirmation, removed: plan.entries.length })
-    return { removed: plan.entries.length }
-  } finally {
-    release(lock, 'cleanup')
+  requireCondition(!checkPath(join(context.run, 'launch.active'), true), 'qa-launch-active')
+  const path = join(context.evidence, 'cleanup-plan.json')
+  const result = join(context.evidence, 'cleanup-result.json')
+  const plan = cleanupPlan(context)
+  if (!confirmation) {
+    writeJson(path, plan)
+    return { plan: path, entries: plan.entries.length, manual: plan.manual.length, sha256: plan.sha256,
+      sshAllocationPending: plan.sshAllocationPending }
   }
+  if (!plan.sshAllocationPending && plan.entries.length === 0 && plan.containers.length === 0 && plan.networks.length === 0 &&
+      checkPath(result, true) && json(result).sha256 === confirmation) {
+    return { removed: 0, alreadyClean: true }
+  }
+  requireApprovedPlan(context, confirmation, plan)
+  requireCondition(plan.manual.length === 0, 'qa-credential-cleanup-pending')
+  removeSshContainers(context, plan.containers)
+  removeSshNetworks(context, plan.networks)
+  const directories = new Map([[context.run, identity(checkPath(context.run))]])
+  const nextLinks = new Map()
+  const lastLink = new Map()
+  for (const { path, identity, type } of plan.entries) {
+    if (type === 'directory') directories.set(join(context.run, path), identity)
+    if (type === 'file') {
+      if (lastLink.has(identity)) nextLinks.set(lastLink.get(identity), path)
+      lastLink.set(identity, path)
+    }
+  }
+  const remainingVersions = new Map()
+  for (const entry of plan.entries) {
+    removePlannedEntry(context.run, entry, directories, remainingVersions, nextLinks.get(entry.path))
+  }
+  const outcome = {
+    removed: plan.entries.length, containersRemoved: plan.containers.length, networksRemoved: plan.networks.length,
+    sshAllocationPending: plan.sshAllocationPending
+  }
+  writeJson(result, { utc: new Date().toISOString(), sha256: confirmation, ...outcome })
+  return outcome
 }
 
 export function credentialPresence(target, output) {
@@ -633,7 +946,7 @@ function recordCredential({ run, resources, evidence, volatile }, action, hostId
   return { state: action }
 }
 
-function main() {
+async function main() {
   const [operation, target, owner, ...args] = process.argv.slice(2)
   if (operation === 'init') {
     console.log(init(target, owner, args[0], args.slice(1)))
@@ -642,8 +955,12 @@ function main() {
   } else {
     const context = openRun(target, owner)
     if (operation === 'snapshot') snapshot(context, args[0])
-    else if (operation === 'prepare') console.log(JSON.stringify(prepare(context, args)))
-    else if (operation === 'process') recordProcess(context, args)
+    else if (operation === 'prepare') {
+      await withSshRunLock(target, () => console.log(JSON.stringify(prepare(openRun(target, owner), args))))
+    }
+    else if (operation === 'process') {
+      await withSshRunLock(context.resourcesPath, () => recordProcess(openRun(target, owner), args))
+    }
     else if (operation === 'lock-peer') console.log(lockPeer(context))
     else if (operation === 'abi') {
       const { electron, modules, napi } = JSON.parse(Buffer.from(args[0], 'base64').toString('utf8'))
@@ -658,7 +975,13 @@ function main() {
         utc: new Date().toISOString(), status, reason, exitCode: Number(exitCode)
       })
     }
-    else if (operation === 'credential') console.log(JSON.stringify(credential(context, args)))
+    else if (operation === 'credential') {
+      await withSshRunLock(target, () => console.log(JSON.stringify(credential(openRun(target, owner), args))))
+    }
+    else if (operation === 'ssh-record') {
+      await withSshRunLock(context.resourcesPath, () => console.log(JSON.stringify(sshRecord(openRun(target, owner), args))))
+    }
+    else if (operation === 'ssh-get') console.log(JSON.stringify(sshGet(context)))
     else if (operation === 'finish') {
       try {
         snapshot(context, 'stopped')
@@ -666,17 +989,18 @@ function main() {
         release(join(target, 'launch.active'), 'smoke')
       }
     }
-    else if (operation === 'dry-run') console.log(JSON.stringify(cleanup(context)))
-    else if (operation === 'apply') {
-      requireCondition(/^[a-f0-9]{64}$/.test(args[0]), 'cleanup-confirmation-required')
-      console.log(JSON.stringify(cleanup(context, args[0])))
+    else if (operation === 'dry-run' || operation === 'apply') {
+      if (operation === 'apply') requireCondition(/^[a-f0-9]{64}$/.test(args[0]), 'cleanup-confirmation-required')
+      await withSshRunLock(target, () => {
+        console.log(JSON.stringify(cleanup(openRun(target, owner), operation === 'apply' ? args[0] : undefined)))
+      })
     } else requireCondition(false, 'unknown-evidence-operation')
   }
 }
 
 if (import.meta.main) {
   try {
-    main()
+    await main()
   } catch (error) {
     console.error(JSON.stringify({ status: 'BLOCKED', reason: failureCode(error) }))
     process.exitCode = 1
