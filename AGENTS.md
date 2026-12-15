@@ -196,6 +196,7 @@ Of the three ADRs recorded from that session, only `docs/agent/adr/0002-no-local
 
 ## 10. Testing
 
+- **Live Electron QA:** use `scripts/qa/run.ps1` or `run.sh` per `private/QA_Workflow.md` §2 and wait for `READY`. Keep regular QA profiles empty; use only the verified fresh Portable credential target for Windows password tests. On an isolation mismatch stop the owned run and record `BLOCKED`.
 - **Must be covered by tests** (critical for security and product behavior):
   - guard patterns (`guard/patterns.ts`) — both firing correctly and not false-positiving;
   - secret masking (`secrets/maskers.ts`) — against real-world leak examples (guide §15);
@@ -204,7 +205,7 @@ Of the three ADRs recorded from that session, only `docs/agent/adr/0002-no-local
   - the host-key decision module (`src/main/ssh/`, extracted from `sessionManager` — see `docs/agent/adr/0016-host-key-trust-is-a-property-of-the-connection.md`) — every branch of "may we trust this key": match, unknown key, changed key, accept, reject, decision timeout, cancel (the Connection died before an answer), and a decision taken without a live Session. Reject, timeout and cancel must leave `known_hosts` untouched; cancel never calls `verify`. The same applies to the wiring in `src/main/ssh/connection.ts` — the only place a `hostVerifier` is set for any Connection: it always delegates to the decision module; `verify(false)` yields a `hostkey-rejected` outcome and never reaches `ready`; `close` cancels a decision still waiting for an answer; a `verify` arriving after the Connection closed never reaches ssh2. This is the implementation of SEC-03 and SSH-07, and a wrong branch degrades silently: no screen reports it, `known_hosts` just quietly fills with the wrong keys.
   - **IPC boundary invariants** (`src/main/ipc/`) — a check inside a request/response handler body without which the renderer could do what the UI forbids (dependents on host delete, a single group/scope on reorder, the settings allow-list, file paths built from renderer input, reaching the Guard) is covered **through the channel** — the registered handler invoked by channel name with raw arguments — in the same change. The sender-check test iterates over every registered channel and checks that nothing is touched before the rejection; an exclusion list must not be added to it. Pure wiring (validator → one delegate call) is not covered by this item — the delegates carry their own tests. Rationale — `docs/agent/adr/0018-ipc-boundary-tested-through-channel.md`.
 - These modules **cannot be changed without updating their tests** in the same change.
-- Test framework — **vitest** (decision from 2026-07-02). Test files — `*.test.ts` next to the module.
+- Application tests use **Vitest** (`*.test.ts` next to the module). Run the standalone QA script tests under the pinned Node toolchain per `private/QA_Workflow.md` §4.4.
 - UI components are covered in 1.0 as needed, with no hard requirement; priority is main-process logic.
 
 ---
@@ -213,6 +214,7 @@ Of the three ADRs recorded from that session, only `docs/agent/adr/0002-no-local
 
 - Before a task: read the relevant spec section and check the screen against the implemented component in `src/renderer/src/components/`.
 - Big changes — plan first, then code.
+- Select defect, dependency-update or pre-release QA per `private/QA_Workflow.md` §4. Tie evidence to the exact artifact and apply cleanup only after confirming the exact dry-run plan.
 - Don't silently do things that weren't asked for (new dependencies, architecture changes, scope expansion).
 - When a trade-off is honestly explained, I'm inclined to accept scope expansion rather than defer the feature — so show alternatives along with their timeline consequences.
 
