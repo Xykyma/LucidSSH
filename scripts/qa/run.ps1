@@ -2,8 +2,10 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory, Position = 0)]
-  [ValidateSet('init', 'smoke', 'cleanup', 'credential')]
+  [ValidateSet('init', 'smoke', 'cleanup', 'credential', 'ssh')]
   [string]$Command,
+  [ValidateSet('start', 'verify')]
+  [string]$SshAction,
   [string]$RunId,
   [ValidateSet('dev', 'unpacked', 'portable')]
   [string]$Mode = 'dev',
@@ -153,6 +155,13 @@ try {
       if ($ConfirmInterruptedSave) { $credentialArgs += 'confirmed-interrupted-save' }
       Invoke-Evidence credential $run $sid @credentialArgs
     }
+    exit 0
+  }
+  if ($Command -eq 'ssh') {
+    $stage = 'ssh-stand-blocked'
+    if (!$SshAction) { throw 'invalid-ssh-arguments' }
+    & $node --disable-warning=ExperimentalWarning (Join-Path $PSScriptRoot 'ssh\stand.mjs') $SshAction $run $sid
+    if ($LASTEXITCODE -ne 0) { throw 'ssh-stand-blocked' }
     exit 0
   }
   $stage = 'working-instance-must-be-closed'

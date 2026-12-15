@@ -8,7 +8,7 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
 fi
 
 stage=linux-x64-without-elevation-required
-run= node= launcher= group_fd= kill_fd= main= started= prepared=0
+run= node= launcher= group_fd= kill_fd= main= started= prepared=0 ssh_action=
 
 evidence() { "$node" --disable-warning=ExperimentalWarning "$script_dir/run-evidence.mjs" "$@"; }
 
@@ -94,7 +94,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
 stage=invalid-run-arguments
 command="${1:-}"
-[[ "$command" == init || "$command" == smoke || "$command" == cleanup ]]
+[[ "$command" == init || "$command" == smoke || "$command" == cleanup || "$command" == ssh ]]
 shift
 mode=dev artifact=- artifact_sha=- asar_sha=- commit= dry_run=0 confirmation= run_id=
 protected=("$home/.config/LucidSSH" "$home/.config/lucidssh" "$home/.cache/LucidSSH" "$home/.cache/lucidssh")
@@ -109,6 +109,7 @@ while (( $# )); do
     --protected-root) protected+=("${2:?}"); shift ;;
     --dry-run) dry_run=1 ;;
     --confirm-plan) confirmation="${2:?}"; shift ;;
+    --action) ssh_action="${2:?}"; shift ;;
     *) exit 1 ;;
   esac
   shift
@@ -137,6 +138,12 @@ if [[ "$command" == cleanup ]]; then
   elif (( ! dry_run )) && [[ -n "$confirmation" ]]; then evidence apply "$run" "$owner" "$confirmation"
   else exit 1
   fi
+  exit 0
+fi
+if [[ "$command" == ssh ]]; then
+  [[ "$ssh_action" == start || "$ssh_action" == verify ]]
+  stage=ssh-stand-blocked
+  "$node" --disable-warning=ExperimentalWarning "$script_dir/ssh/stand.mjs" "$ssh_action" "$run" "$owner"
   exit 0
 fi
 stage=working-instance-must-be-closed
