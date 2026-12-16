@@ -15,6 +15,7 @@ param(
   [string]$Commit,
   [string[]]$ProtectedRoot = @(),
   [switch]$CheckLock,
+  [switch]$ChromiumLog,
   [ValidateSet('prepare', 'created', 'authorize-removal', 'removed')]
   [string]$CredentialAction,
   [string]$HostId,
@@ -68,8 +69,13 @@ function Get-MainProcess($Job, $Launch, [int]$SessionId, [string]$Sid, [int]$Exp
     $argv = [QaJob]::Arguments($item.CommandLine)
     if ($argv -match '^--type(?:=|$)') { continue }
     $profile = @($argv -match '^--user-data-dir(?:=|$)')
+    $logFlags = @($argv -match '^--(?:enable-logging|log-file)(?:=|$)')
+    $logMatches = if ($Launch.chromiumLog) {
+      $logFlags.Count -eq 2 -and $logFlags -ccontains '--enable-logging=file' -and
+        $logFlags -ccontains "--log-file=$($Launch.chromiumLog)"
+    } else { $logFlags.Count -eq 0 }
     $owner = Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid
-    if ($profile.Count -ne 1 -or $profile[0] -cne $Launch.flag -or
+    if ($profile.Count -ne 1 -or $profile[0] -cne $Launch.flag -or !$logMatches -or
         $owner.ReturnValue -ne 0 -or $owner.Sid -ne $Sid -or $item.SessionId -ne $SessionId -or
         $argv -match '^--(?:inspect|remote-debugging|no-sandbox|disable-setuid-sandbox)' -or
         $id -notin $Job.Pids()) { throw 'actual Electron identity or arguments differ' }
@@ -101,6 +107,9 @@ try {
   Assert-PlainPath (Join-Path $root 'toolchain')
   Assert-PlainPath $roaming
   $stage = 'invalid-run-arguments'
+  if ($ChromiumLog -and ($Command -ne 'smoke' -or $Mode -ne 'unpacked' -or $CheckLock)) {
+    throw 'Chromium logging requires one unpacked smoke'
+  }
   if ($Command -ne 'init') {
     if ($RunId -cnotmatch '^\d{8}T\d{6}Z-[a-f0-9]{12}-[a-f0-9-]{36}$') { throw 'run ID required' }
     $run = Join-Path (Join-Path $root 'runs') $RunId
@@ -178,7 +187,9 @@ try {
   $artifactArg = if ($Artifact) { $Artifact } else { '-' }
   $shaArg = if ($Sha256) { $Sha256 } else { '-' }
   $asarArg = if ($AsarSha256) { $AsarSha256 } else { '-' }
-  $launch = Invoke-Evidence prepare $run $sid $Mode $artifactArg $shaArg $asarArg $runtimeBase64 | ConvertFrom-Json
+  $prepareArgs = @($Mode, $artifactArg, $shaArg, $asarArg, $runtimeBase64)
+  if ($ChromiumLog) { $prepareArgs += 'chromium-log' }
+  $launch = Invoke-Evidence prepare $run $sid @prepareArgs | ConvertFrom-Json
   $prepared = $true
   if ($Mode -eq 'dev') {
     $workToolchain = Join-Path $run 'volatile\work\scripts\qa\toolchain.ps1'
@@ -193,6 +204,7 @@ try {
   $job = [QaJob]::new()
   $exe = $launch.executable
   $arguments = @($launch.flag)
+  if ($launch.chromiumLog) { $arguments += @('--enable-logging=file', "--log-file=$($launch.chromiumLog)") }
   $savedPath = $env:PATH
   $savedTemp = $env:TEMP
   $savedTmp = $env:TMP

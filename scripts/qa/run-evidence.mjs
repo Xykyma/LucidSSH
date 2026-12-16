@@ -257,11 +257,14 @@ function git(work, ...args) {
   return execFileSync('git', ['-C', work, ...args], { stdio: ['ignore', 'pipe', 'ignore'] })
 }
 
-function prepare(context, [mode, artifact, expectedHash, expectedAsar, runtimeBase64]) {
+function prepare(context, [mode, artifact, expectedHash, expectedAsar, runtimeBase64, diagnostics]) {
   const { run, resources, volatile, evidence } = context
+  requireCondition(diagnostics === undefined || (mode === 'unpacked' && diagnostics === 'chromium-log'),
+    'invalid-chromium-log-option')
   const lock = acquire(context, 'smoke')
   try {
     requireCondition(checkVolatile(context) && !checkPath(join(evidence, 'launch.json'), true), 'expected-new-run')
+    if (diagnostics) assertNoNestedMount(volatile, mountedPaths())
     requireCondition((windows ? ['dev', 'unpacked', 'portable'] : ['dev', 'unpacked', 'appimage']).includes(mode),
       'unsupported-launch-mode')
     const work = join(volatile, 'work')
@@ -310,6 +313,7 @@ function prepare(context, [mode, artifact, expectedHash, expectedAsar, runtimeBa
     const runtime = JSON.parse(Buffer.from(runtimeBase64, 'base64').toString('utf8'))
     const launch = {
       mode, work, profile, appDir, temp, xdg, executable, artifact, artifactHash, asarHash: sums[1]?.[1] ?? null,
+      chromiumLog: diagnostics ? join(temp, 'chromium.log') : null,
       sourceSha: resources.sha, sourceTree: git(work, 'rev-parse', 'HEAD^{tree}').toString().trim(),
       artifactBinding: mode === 'dev' ? 'measured local binary' : 'operator-supplied build digest verified',
       flag: `--user-data-dir=${profile}`, tree: patch.length ? 'tracked patch' : 'clean',
