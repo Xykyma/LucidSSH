@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -38,6 +38,47 @@ function command(operation, run, ...args) {
     encoding: 'utf8'
   })
 }
+
+test('only an opt-in unpacked run gets a Chromium log inside its volatile directory', (t) => {
+  for (const [mode, option, logExpected] of [
+    ['unpacked', undefined, false],
+    ['unpacked', 'chromium-log', true],
+    ['dev', 'chromium-log', null],
+    ['unpacked', 'chromium-log=outside-the-run', null]
+  ]) {
+    const { run } = fixture(t)
+    const work = join(run, 'volatile', 'work')
+    const git = (...args) => execFileSync('git', ['-C', work, ...args], { stdio: 'pipe' })
+    mkdirSync(work, { recursive: true })
+    git('init')
+    const artifact = join(work, process.platform === 'win32' ? 'LucidSSH.exe' : 'lucidssh')
+    const asar = join(work, 'resources', 'app.asar')
+    mkdirSync(join(work, 'resources'))
+    writeFileSync(artifact, 'synthetic executable')
+    writeFileSync(asar, 'synthetic archive')
+    const hash = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
+    git('add', '.')
+    git('-c', 'user.name=QA', '-c', 'user.email=qa@example.invalid', 'commit', '--no-gpg-sign', '-m', 'artifact')
+    const resourcesPath = join(run, 'resources.json')
+    const resources = JSON.parse(readFileSync(resourcesPath))
+    resources.sha = git('rev-parse', 'HEAD').toString().trim()
+    writeFileSync(resourcesPath, JSON.stringify(resources))
+
+    const args = [mode, artifact, hash(artifact), hash(asar), Buffer.from('{}').toString('base64')]
+    if (option) args.push(option)
+    const result = command('prepare', run, ...args)
+    if (logExpected === null) {
+      assert.equal(result.status, 1)
+      assert.match(result.stderr, /invalid-chromium-log-option/)
+      assert.equal(existsSync(join(run, 'launch.active')), false)
+      continue
+    }
+    assert.equal(result.status, 0, result.stderr)
+    const launch = JSON.parse(result.stdout)
+    assert.equal(launch.chromiumLog, logExpected ? join(run, 'volatile', 'tmp', 'chromium.log') : null)
+    assert.equal(existsSync(join(run, 'evidence', 'chromium.log')), false)
+  }
+})
 
 test('cleanup and competing SSH operations cannot run while an SSH start owns the run', async (t) => {
   const { run } = fixture(t)

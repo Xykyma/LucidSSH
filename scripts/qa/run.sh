@@ -97,6 +97,7 @@ command="${1:-}"
 [[ "$command" == init || "$command" == smoke || "$command" == cleanup || "$command" == ssh ]]
 shift
 mode=dev artifact=- artifact_sha=- asar_sha=- commit= dry_run=0 confirmation= run_id=
+diagnostics=()
 protected=("$home/.config/LucidSSH" "$home/.config/lucidssh" "$home/.cache/LucidSSH" "$home/.cache/lucidssh")
 while (( $# )); do
   case "$1" in
@@ -107,6 +108,7 @@ while (( $# )); do
     --asar-sha256) asar_sha="${2:?}"; shift ;;
     --commit) commit="${2:?}"; shift ;;
     --protected-root) protected+=("${2:?}"); shift ;;
+    --chromium-log) diagnostics=(chromium-log) ;;
     --dry-run) dry_run=1 ;;
     --confirm-plan) confirmation="${2:?}"; shift ;;
     --action) ssh_action="${2:?}"; shift ;;
@@ -114,6 +116,7 @@ while (( $# )); do
   esac
   shift
 done
+if (( ${#diagnostics[@]} )); then [[ "$command" == smoke && "$mode" == unpacked ]]; fi
 if [[ "$command" != init ]]; then
   [[ "$run_id" =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}-[a-f0-9-]{36}$ ]]
   run="$root/runs/$run_id"
@@ -156,7 +159,7 @@ systemctl --user show --property=Version --value >/dev/null
 stage=launch-preflight
 work="$run/volatile/work"
 runtime_b64="$(printf '%s' "$runtime_json" | base64 -w0)"
-launch="$(evidence prepare "$run" "$owner" "$mode" "$artifact" "$artifact_sha" "$asar_sha" "$runtime_b64")"
+launch="$(evidence prepare "$run" "$owner" "$mode" "$artifact" "$artifact_sha" "$asar_sha" "$runtime_b64" "${diagnostics[@]}")"
 prepared=1
 if [[ "$mode" == dev ]]; then
   [[ "$(realpath -e -- "$work/scripts/qa/toolchain.sh")" == "$work/scripts/qa/toolchain.sh" ]]
@@ -179,6 +182,12 @@ data="$(get_launch_field xdg.data)"
 [[ "$(evidence hash "$exe")" == "$(get_launch_field artifactHash)" ]]
 
 args=("$exe" "$flag")
+chromium_log="$(get_launch_field 'chromiumLog ?? ""')"
+launcher_output=/dev/null
+if [[ -n "$chromium_log" ]]; then
+  args+=(--enable-logging=file "--log-file=$chromium_log")
+  launcher_output="$short_temp/electron-stdio.log"
+fi
 if [[ "$mode" == dev ]]; then
   args=("$node" "$(dirname "$node")/../lib/node_modules/npm/bin/npm-cli.js" run dev -- -- "$flag")
 fi
@@ -190,9 +199,10 @@ gate="$run/volatile/.scope-pinned"
 [[ ! -e "$gate" && ! -L "$gate" ]]
 # Hold the synthetic startup shell until the kernel cgroup is pinned by the supervisor.
 systemd-run --user --scope --quiet --unit="$unit" --property=TimeoutStopSec=10s -- \
-  bash -c 'gate=$1; shift; deadline=$((SECONDS+15)); until [[ -f "$gate" ]]; do
+  bash -c 'gate=$1; output=$2; shift 2; deadline=$((SECONDS+15)); until [[ -f "$gate" ]]; do
     (( SECONDS < deadline )) || exit 1; sleep .05
-  done; exec "$@"' -- "$gate" env "PATH=$(dirname "$node"):$PATH" "TMPDIR=$short_temp" "$app_bus" \
+  done; exec "$@" >"$output" 2>&1' -- "$gate" "$launcher_output" env \
+  "PATH=$(dirname "$node"):$PATH" "TMPDIR=$short_temp" "$app_bus" \
   "XDG_CONFIG_HOME=$config" "XDG_CACHE_HOME=$cache" "XDG_DATA_HOME=$data" "${args[@]}" >/dev/null 2>&1 &
 launcher=$!
 stage=qa-cgroup-not-pinned
@@ -239,14 +249,22 @@ while (( SECONDS < deadline )) && kill -0 "$launcher" 2>/dev/null; do
       [[ "$pid" == "$launcher" ]] || continue
     fi
     profile_flags=()
+    log_flags=()
     for arg in "${argv[@]}"; do
       case "$arg" in
         --type|--type=*) continue 2 ;;
         --user-data-dir|--user-data-dir=*) profile_flags+=("$arg") ;;
+        --enable-logging|--enable-logging=*|--log-file|--log-file=*) log_flags+=("$arg") ;;
         --inspect*|--remote-debugging*|--no-sandbox*|--disable-setuid-sandbox*) exit 1 ;;
       esac
     done
     [[ "${#profile_flags[@]}" == 1 && "${profile_flags[0]}" == "$flag" ]]
+    if [[ -n "$chromium_log" ]]; then
+      [[ "${#log_flags[@]}" == 2 && "${log_flags[0]}" == --enable-logging=file &&
+        "${log_flags[1]}" == "--log-file=$chromium_log" ]]
+    else
+      [[ "${#log_flags[@]}" == 0 ]]
+    fi
     expected_env=("XDG_CONFIG_HOME=$config" "XDG_CACHE_HOME=$cache" "XDG_DATA_HOME=$data" "$app_bus")
     if [[ "$mode" == appimage ]]; then expected_env+=("APPIMAGE=$exe"); fi
     for expected in "${expected_env[@]}"; do
